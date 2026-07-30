@@ -1,0 +1,139 @@
+# ============================================================================
+# .pre-commit-config.yaml
+# C / C++ / Python 混合项目预提交钩子 (pre-commit hooks) 配置
+# ============================================================================
+#
+# 使用流程:
+#
+#   1) 安装 pre-commit (首次, 仅需一次)
+#      pip install pre-commit
+#
+#   2) 安装钩子到当前 Git 仓库 (每次 clone 后执行一次)
+#      pre-commit install
+#      # 可选: 安装 提交信息 钩子
+#      pre-commit install --hook-type commit-msg
+#
+#   3) 手动触发全部钩子 (调试/验证时使用)
+#      pre-commit run --all-files
+#
+#   4) 针对单个文件触发
+#      pre-commit run --files path/to/file.py
+#
+#   5) 跳过钩子提交 (紧急情况, 不推荐)
+#      git commit --no-verify -m "message"
+#
+#   6) 更新所有钩子版本至最新 tag
+#      pre-commit autoupdate
+#
+#   7) 更新单个 repo 的钩子版本
+#      pre-commit autoupdate --repo https://github.com/astral-sh/ruff-pre-commit
+#
+#   8) 卸载钩子
+#      pre-commit uninstall
+#
+# ============================================================================
+
+# ---------------------------------------------------------------------------
+# 全局排除: 忽略常用的编译/构建/虚拟环境/缓存目录, 以及大型二进制模型文件;
+# (?x) 启用宽松模式, 允许多行正则与 # 注释;
+# ---------------------------------------------------------------------------
+exclude: |
+    (?x)(
+      ^build/|
+      ^dist/|
+      ^\.venv/|
+      ^venv/|
+      ^node_modules/|
+      ^__pycache__/|
+      ^\.git/|
+      ^\.mypy_cache/|
+      ^\.pytest_cache/|
+      ^\.ruff_cache/|
+      ^\.vscode/|
+      ^\.idea/|
+      ^.*\.egg-info/|
+      ^_build/|
+      ^tests/data/|
+      # 常见的二进制 / 模型文件格式
+      .*\.(pb|onnx|bin|pt|pth|ckpt|h5|hdf5|trt|plan|tflite|mlmodel|torchscript|mar|model|weights|wts|mnn|ncnn|paddle|npz)$
+    )
+
+repos:
+    # ==========================================================================
+    # 1. 基础维护: 去除行尾空格 / 修正 EOF / 校验 YAML / JSON
+    # ==========================================================================
+    - repo: https://github.com/pre-commit/pre-commit-hooks
+      rev: v5.0.0
+      hooks:
+          # 去除行尾多余的空格
+          - id: trailing-whitespace
+            name: (common) 去除行尾空格
+
+          # 确保文件末尾有且仅有一个换行符
+          - id: end-of-file-fixer
+            name: (common) 修复文件末尾换行
+
+          # 校验 YAML 文件语法
+          - id: check-yaml
+            name: (common) 校验 YAML 语法
+            args: [--allow-multiple-documents]
+
+          # 校验 JSON 文件语法
+          - id: check-json
+            name: (common) 校验 JSON 语法
+
+          # 检测并阻止合并冲突标记 (<<<<<<<, =======, >>>>>>>)
+          - id: check-merge-conflict
+            name: (common) 检测合并冲突标记
+
+          # 检测大文件 (默认 500KB) , 防止误提交
+          - id: check-added-large-files
+            name: (common) 检测过大文件
+            args: [--maxkb=1024]
+
+    # ==========================================================================
+    # 2. Python 代码质量: Ruff (检查 + 格式化)
+    # ==========================================================================
+    - repo: https://github.com/astral-sh/ruff-pre-commit
+      # 与 ruff.toml 中 target-version = "py310" 保持兼容;
+      rev: v0.9.0
+      hooks:
+          # 2a. Ruff lint 检查 (自动读取 ruff.toml 配置)
+          - id: ruff
+            name: (Python) Ruff lint 检查
+            args: [--fix]
+            types_or: [python, pyi]
+
+          # 2b. Ruff 代码格式化 (替代 black / autopep8)
+          - id: ruff-format
+            name: (Python) Ruff 代码格式化
+            types_or: [python, pyi]
+
+    # ==========================================================================
+    # 3. C / C++ 代码质量: clang-format
+    # ==========================================================================
+    - repo: https://github.com/pre-commit/mirrors-clang-format
+      rev: v19.1.0
+      hooks:
+          - id: clang-format
+            name: (C/C++) clang-format 格式化
+            # 仅对 C / C++ 源文件执行格式化;
+            types_or: [c, c++]
+
+    # ==========================================================================
+    # 4. Markdown 链接检查 (使用项目自带的 .link-check-*.json 配置)
+    # ==========================================================================
+    - repo: https://github.com/tcort/markdown-link-check
+      rev: v3.14.1
+      hooks:
+          # 仅检查相对路径链接, 忽略外部 https 链接;
+          - id: markdown-link-check
+            name: (Markdown) 相对路径链接检查
+            args: [--config, ".link-check-relative.json", --quiet]
+            files: \.md$
+          # 全量链接检查 (包括外部链接), 仅手动触发;
+          - id: markdown-link-check
+            name: (Markdown) 全量链接检查(手动)
+            args: [--config, ".link-check.json", --quiet]
+            files: \.md$
+            stages: [manual]
