@@ -1367,30 +1367,22 @@ def save_to_excel(all_results, model_patterns, output_path):  # noqa: C901 - Exc
 def collect_onnx_files(onnx_arg):
     """
     收集ONNX文件路径
-    支持: 单个文件/多个文件(逗号分隔)/目录
+    支持: 单个ONNX文件 / 单个目录(递归遍历)
     """
     onnx_paths = []
 
     if os.path.isfile(onnx_arg):
-        # 单个文件
         if onnx_arg.endswith(".onnx"):
             onnx_paths.append(onnx_arg)
         else:
             print(f"警告: 文件不是ONNX格式: {onnx_arg}")
     elif os.path.isdir(onnx_arg):
-        # 目录, 遍历所有 onnx 文件
         for root, _dirs, files in os.walk(onnx_arg):
             for file in files:
                 if file.endswith(".onnx"):
                     onnx_paths.append(os.path.join(root, file))
-    elif "," in onnx_arg:
-        # 多个文件路径, 逗号分隔
-        for path in onnx_arg.split(","):
-            path = path.strip()
-            if os.path.isfile(path) and path.endswith(".onnx"):
-                onnx_paths.append(path)
     else:
-        print(f"警告: 无法识别的ONNX路径: {onnx_arg}")
+        print(f"警告: 路径不存在: {onnx_arg}")
 
     return onnx_paths
 
@@ -1411,7 +1403,8 @@ def main():
         epilog="""
 示例用法:
   python analyze_onnx_op.py --onnx /path/to/model.onnx
-  python analyze_onnx_op.py --onnx /path/to/model1.onnx,/path/to/model2.onnx
+  python analyze_onnx_op.py --onnx /path/to/dir1 /path/to/dir2
+  python analyze_onnx_op.py --onnx /path/to/dir /path/to/file1.onnx /path/to/file2.onnx
   python analyze_onnx_op.py --onnx /path/to/onnx_directory --output /path/to/output.xlsx
         """,
     )
@@ -1419,8 +1412,9 @@ def main():
     parser.add_argument(
         "--onnx",
         type=str,
+        nargs="+",
         required=True,
-        help="ONNX文件路径、多个ONNX路径\033[31m(逗号分隔)\033[0m或包含ONNX文件的目录",
+        help="ONNX文件或目录路径(支持同时指定多个, 自动混合收集);",
     )
     parser.add_argument(
         "--output",
@@ -1430,8 +1424,10 @@ def main():
     )
     args = parser.parse_args()
 
-    # 收集所有ONNX文件
-    onnx_paths = collect_onnx_files(args.onnx)
+    # 收集所有ONNX文件(支持文件和目录混合)
+    onnx_paths = []
+    for path in args.onnx:
+        onnx_paths.extend(collect_onnx_files(path))
 
     if not onnx_paths:
         print("错误: 未找到任何ONNX文件")
