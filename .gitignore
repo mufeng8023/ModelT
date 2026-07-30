@@ -1,0 +1,44 @@
+
+# 基础忽略
+*.idea
+*.vscode
+
+# C/C++ 编译产物
+build/
+bin/
+*.o
+*.obj
+*.so
+*.dylib
+*.dll
+*.a
+
+# Python 缓存与虚拟环境
+/**/*__pycache__*
+*.py[cod]
+*.pytest_cache
+.DS_Store
+Thumbs.db
+
+.venv/
+venv/
+*.egg-info/
+dist/
+.pytest_cache/
+.ruff_cache/
+
+/logs
+/log
+/**/*.log
+/**/checkpoints/
+/**/checkpoint/
+ckpt/
+/tensorboard
+/outputs
+
+/**/*temp_*
+
+/onnx*/
+**/*.onnx
+
+cspell.json
