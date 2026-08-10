@@ -1,7 +1,7 @@
 
 # 基础忽略
-*.idea
-*.vscode
+*.idea/
+*.vscode/
 
 # C/C++ 编译产物
 build/
@@ -27,18 +27,18 @@ dist/
 .pytest_cache/
 .ruff_cache/
 
-/logs
-/log
+logs/
+log/
 /**/*.log
 /**/checkpoints/
 /**/checkpoint/
 ckpt/
-/tensorboard
-/outputs
+tensorboard/
+outputs/
 
 /**/*temp_*
 
-/onnx*/
-**/*.onnx
+onnx*/
+/**/*.onnx
 
 cspell.json
