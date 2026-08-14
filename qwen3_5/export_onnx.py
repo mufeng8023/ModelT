@@ -32,7 +32,9 @@ Copyright (c) 2026 by gxs, All Rights Reserved.
 import argparse
 import datetime
 import os
+import shutil
 import sys
+import tempfile
 
 import numpy as np
 import onnxruntime as ort
@@ -357,6 +359,31 @@ class Qwen3_5VisionExportWrapper(nn.Module):
         return merged_hidden_states
 
 
+def _save_onnx_external_data(model, onnx_path):
+    """以 external data 形式保存模型为 .onnx 与同名 .data 两个文件;
+
+    权重张量单独写入 .data 文件, 避免单个序列化文件超过 2GB 上限;
+    """
+    location = os.path.splitext(os.path.basename(onnx_path))[0] + ".data"
+    onnx.save(
+        model,
+        onnx_path,
+        save_as_external_data=True,
+        all_tensors_to_one_file=True,
+        location=location,
+        size_threshold=1024,
+    )
+
+
+def _model_file_size_mb(onnx_path):
+    """统计 .onnx 与外部 .data 文件的总大小 (MB);"""
+    total = os.path.getsize(onnx_path)
+    data_path = os.path.splitext(onnx_path)[0] + ".data"
+    if os.path.exists(data_path):
+        total += os.path.getsize(data_path)
+    return total / (1024 * 1024)
+
+
 def export_vision_onnx(args, logger):
     """导出 Qwen3.5 视觉模型为 ONNX 并验证与 torch 输出一致;"""
     if args.device >= 0 and torch.cuda.is_available():
@@ -422,7 +449,10 @@ def export_vision_onnx(args, logger):
 
     save_dir = os.path.join(os.path.abspath(args.save_dir), os.path.basename(args.model_path))
     os.makedirs(save_dir, exist_ok=True)
-    onnx_path = os.path.join(save_dir, "qwen3_5_vision.onnx")
+    # 使用 tempfile 生成随机临时目录, 承载原始导出模型, onnxsim 后转存最终目录并清理;
+    tmp_dir = tempfile.mkdtemp(prefix="qwen3_5_vision_tmp_", dir=save_dir)
+    tmp_onnx_path = os.path.join(tmp_dir, "qwen3_5_vision.onnx")
+    final_onnx_path = os.path.join(save_dir, "qwen3_5_vision.onnx")
 
     logger.info(f"导出 ONNX (opset={args.op_version}) ...")
     logger.info(f"输入 patches shape: {tuple(patches_padded.shape)}")
@@ -448,14 +478,14 @@ def export_vision_onnx(args, logger):
                 position_ids_padded,
                 attention_mask,
             ),
-            onnx_path,
+            tmp_onnx_path,
             input_names=input_name_with_idx,
             output_names=output_name_with_idx,
             opset_version=args.op_version,
             dynamo=False,
             do_constant_folding=True,
         )
-    logger.info(f"ONNX 已导出: {onnx_path}")
+    logger.info(f"ONNX 已导出到临时目录: {tmp_onnx_path}")
 
     # torch 参考输出与 onnxruntime 验证;
     pixel_values_flat = patches.reshape(seq_len, -1)
@@ -483,7 +513,7 @@ def export_vision_onnx(args, logger):
         if torch.cuda.is_available()
         else ["CPUExecutionProvider"]
     )
-    ort_session = ort.InferenceSession(onnx_path, providers=providers)
+    ort_session = ort.InferenceSession(tmp_onnx_path, providers=providers)
 
     # 构造带序号输入的 onnxruntime 输入字典, 键名与导出时的 input_names 保持一致;
     ort_inputs = {
@@ -514,20 +544,23 @@ def export_vision_onnx(args, logger):
     except AssertionError as exc:
         logger.warning(f"输出存在偏差: {exc}")
 
-    logger.info("使用 onnxsim 优化模型...")
+    logger.info("使用 onnxsim 优化模型并保存到最终目录 ...")
     try:
-        onnx_model = onnx.load(onnx_path)
+        onnx_model = onnx.load(tmp_onnx_path)
         model_sim, check = simplify(onnx_model)
         if check:
-            onnx.save(model_sim, onnx_path)
-            logger.info("onnxsim 优化完成并已保存;")
+            _save_onnx_external_data(model_sim, final_onnx_path)
+            logger.info(f"onnxsim 优化完成并已保存: {final_onnx_path}")
         else:
-            logger.warning("onnxsim 校验失败, 保留原始模型;")
+            logger.warning("onnxsim 校验失败, 将原始模型保存到最终目录;")
+            _save_onnx_external_data(onnx_model, final_onnx_path)
     except Exception as exc:  # noqa: BLE001
-        logger.warning(f"onnxsim 优化失败, 保留原始模型: {exc}")
+        logger.warning(f"onnxsim 优化失败, 将原始模型保存到最终目录: {exc}")
+        _save_onnx_external_data(onnx.load(tmp_onnx_path), final_onnx_path)
 
-    model_size = os.path.getsize(onnx_path) / (1024 * 1024)
+    model_size = _model_file_size_mb(final_onnx_path)
     logger.info(f"最终模型大小: {model_size:.2f} MB")
+    shutil.rmtree(tmp_dir, ignore_errors=True)
     logger.info("视觉模型导出完成;")
 
 
@@ -1247,6 +1280,8 @@ def export_text_onnx(args, logger):  # noqa: C901
 
     save_dir = os.path.join(os.path.abspath(args.save_dir), os.path.basename(args.model_path))
     os.makedirs(save_dir, exist_ok=True)
+    # 使用 tempfile 生成随机临时目录, 承载原始导出模型;
+    tmp_dir = tempfile.mkdtemp(prefix="qwen3_5_text_tmp_", dir=save_dir)
     config_meta = {
         "seq_len": str(args.seq_len),
         "cache_len": str(args.cache_len),
@@ -1258,6 +1293,7 @@ def export_text_onnx(args, logger):  # noqa: C901
     prefill_wrapper = Qwen3_5TextPrefillONNX(causal_lm, args.seq_len, args.chunk_size)
     prefill_wrapper.eval()
 
+    prefill_tmp_path = os.path.join(tmp_dir, f"qwen3_5_llm_prefill_seq{args.seq_len}.onnx")
     prefill_onnx_path = os.path.join(save_dir, f"qwen3_5_llm_prefill_seq{args.seq_len}.onnx")
     logger.info(f"导出 prefill ONNX (opset={args.op_version}) ...")
 
@@ -1281,19 +1317,20 @@ def export_text_onnx(args, logger):  # noqa: C901
         torch.onnx.export(
             prefill_wrapper,
             (input_ids, position_ids, attention_mask),
-            prefill_onnx_path,
+            prefill_tmp_path,
             input_names=prefill_input_names,
             output_names=prefill_output_names,
             opset_version=args.op_version,
             dynamo=False,
             do_constant_folding=True,
         )
-    logger.info(f"prefill ONNX 已导出: {prefill_onnx_path}")
+    logger.info(f"prefill ONNX 已导出到临时目录: {prefill_tmp_path}")
 
     # ===================== 导出 decode 模型 =====================
     decode_wrapper = Qwen3_5TextDecodeONNX(causal_lm, args.cache_len)
     decode_wrapper.eval()
 
+    decode_tmp_path = os.path.join(tmp_dir, f"qwen3_5_llm_decode_cache{args.cache_len}.onnx")
     decode_onnx_path = os.path.join(save_dir, f"qwen3_5_llm_decode_cache{args.cache_len}.onnx")
     logger.info(f"导出 decode ONNX (opset={args.op_version}) ...")
 
@@ -1359,24 +1396,14 @@ def export_text_onnx(args, logger):  # noqa: C901
         torch.onnx.export(
             decode_wrapper,
             tuple(decode_dummy_inputs),
-            decode_onnx_path,
+            decode_tmp_path,
             input_names=decode_input_names,
             output_names=decode_output_names,
             opset_version=args.op_version,
             dynamo=False,
             do_constant_folding=True,
         )
-    logger.info(f"decode ONNX 已导出: {decode_onnx_path}")
-
-    # ===================== 写入支持长度信息到 metadata =====================
-    logger.info("写入支持长度信息到 ONNX metadata ...")
-    for path in (prefill_onnx_path, decode_onnx_path):
-        onnx_model = onnx.load(path)
-        for key, value in config_meta.items():
-            meta = onnx_model.metadata_props.add()
-            meta.key = key
-            meta.value = value
-        onnx.save(onnx_model, path)
+    logger.info(f"decode ONNX 已导出到临时目录: {decode_tmp_path}")
 
     # ===================== torch 参考输出 =====================
     logger.info("生成 torch 参考输出以验证 ...")
@@ -1412,7 +1439,7 @@ def export_text_onnx(args, logger):  # noqa: C901
     )
 
     # prefill 验证;
-    prefill_session = ort.InferenceSession(prefill_onnx_path, providers=providers)
+    prefill_session = ort.InferenceSession(prefill_tmp_path, providers=providers)
     prefill_ort_inputs = {
         prefill_input_names[0]: input_ids.cpu().numpy().astype(np.int64),
         prefill_input_names[1]: position_ids.cpu().numpy().astype(np.int64),
@@ -1424,7 +1451,7 @@ def export_text_onnx(args, logger):  # noqa: C901
     logger.info(f"prefill logits 对比: max={prefill_diff.max():.6e}, mean={prefill_diff.mean():.6e}")
 
     # decode 验证 (onnx 与 torch 使用相同的 prefill cache 输入);
-    decode_session = ort.InferenceSession(decode_onnx_path, providers=providers)
+    decode_session = ort.InferenceSession(decode_tmp_path, providers=providers)
     decode_ort_inputs = {
         decode_input_names[0]: decode_ids.cpu().numpy().astype(np.int64),
         decode_input_names[1]: decode_pos.cpu().numpy().astype(np.int64),
@@ -1437,24 +1464,32 @@ def export_text_onnx(args, logger):  # noqa: C901
     decode_diff = np.abs(decode_torch_logits - decode_ort_out[0])
     logger.info(f"decode logits 对比: max={decode_diff.max():.6e}, mean={decode_diff.mean():.6e}")
 
-    # ===================== 简化并回写 =====================
-    logger.info("使用 onnxsim 优化模型 ...")
-    for path in (prefill_onnx_path, decode_onnx_path):
+    # ===================== 写入 metadata, onnxsim 优化并回写到最终目录 =====================
+    logger.info("写入 metadata, 使用 onnxsim 优化并保存到最终目录 ...")
+    for tmp_path, final_path in ((prefill_tmp_path, prefill_onnx_path), (decode_tmp_path, decode_onnx_path)):
         try:
-            onnx_model = onnx.load(path)
+            onnx_model = onnx.load(tmp_path)
             model_sim, check = simplify(onnx_model)
-            if check:
-                onnx.save(model_sim, path)
-                logger.info(f"onnxsim 优化完成: {os.path.basename(path)}")
-            else:
-                logger.warning(f"onnxsim 校验失败, 保留原始模型: {os.path.basename(path)}")
+            if not check:
+                logger.warning(f"onnxsim 校验失败, 使用原始模型: {os.path.basename(tmp_path)}")
+                model_sim = onnx_model
         except Exception as exc:  # noqa: BLE001
-            logger.warning(f"onnxsim 优化失败, 保留原始模型: {os.path.basename(path)}: {exc}")
+            logger.warning(f"onnxsim 优化失败, 使用原始模型: {os.path.basename(tmp_path)}: {exc}")
+            model_sim = onnx.load(tmp_path)
+
+        # 写入支持长度信息到 metadata;
+        for key, value in config_meta.items():
+            meta = model_sim.metadata_props.add()
+            meta.key = key
+            meta.value = value
+        _save_onnx_external_data(model_sim, final_path)
+        logger.info(f"已保存: {final_path}")
 
     for path in (prefill_onnx_path, decode_onnx_path):
-        model_size = os.path.getsize(path) / (1024 * 1024)
+        model_size = _model_file_size_mb(path)
         logger.info(f"{os.path.basename(path)} 大小: {model_size:.2f} MB")
 
+    shutil.rmtree(tmp_dir, ignore_errors=True)
     logger.info("LLM 文本解码器导出完成;")
 
 
