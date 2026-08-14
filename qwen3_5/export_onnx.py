@@ -110,8 +110,8 @@ def parse_args():
     parser.add_argument(
         "--op_version",
         type=int,
-        default=17,
-        choices=list(range(11, 20)),
+        default=11,
+        choices=list(range(7, 20)),
         help="ONNX opset version;",
     )
     parser.add_argument(
@@ -401,33 +401,56 @@ def export_vision_onnx(args, logger):
     bilinear_indices = bilinear_indices.to(device=device, dtype=torch.int64)
     bilinear_weights = bilinear_weights.to(device=device, dtype=torch.float32)
 
-    patches_padded, position_ids_padded, bilinear_indices_padded, bilinear_weights_padded, attention_mask = (
-        pad_to_fixed(
-            patches,
-            position_ids,
-            bilinear_indices,
-            bilinear_weights,
-            valid_len=seq_len,
-            max_patches=MAX_PATCHES,
-            device=device,
-        )
+    (
+        patches_padded,
+        position_ids_padded,
+        bilinear_indices_padded,
+        bilinear_weights_padded,
+        attention_mask,
+    ) = pad_to_fixed(
+        patches,
+        position_ids,
+        bilinear_indices,
+        bilinear_weights,
+        valid_len=seq_len,
+        max_patches=MAX_PATCHES,
+        device=device,
     )
 
     wrapper = Qwen3_5VisionExportWrapper(vision).to(device=device, dtype=torch_dtype)
     wrapper.eval()
 
-    os.makedirs(args.save_dir, exist_ok=True)
-    onnx_path = os.path.join(args.save_dir, "qwen3_5_vision.onnx")
+    save_dir = os.path.join(os.path.abspath(args.save_dir), os.path.basename(args.model_path))
+    os.makedirs(save_dir, exist_ok=True)
+    onnx_path = os.path.join(save_dir, "qwen3_5_vision.onnx")
 
     logger.info(f"导出 ONNX (opset={args.op_version}) ...")
     logger.info(f"输入 patches shape: {tuple(patches_padded.shape)}")
     with torch.no_grad():
+        # 根据经验对输入添加排序的序号更方便
+        input_name_list = [
+            "patches_padded",
+            "bilinear_indices_padded",
+            "bilinear_weights_padded",
+            "position_ids_padded",
+            "attention_mask",
+        ]
+        input_name_with_idx = [f"in_{idx:02d}_{name}" for idx, name in enumerate(input_name_list)]
+        output_name_list = ["vision_output"]
+        output_name_with_idx = [f"out_{idx:02d}_{name}" for idx, name in enumerate(output_name_list)]
+
         torch.onnx.export(
             wrapper,
-            (patches_padded, bilinear_indices_padded, bilinear_weights_padded, position_ids_padded, attention_mask),
+            (
+                patches_padded,
+                bilinear_indices_padded,
+                bilinear_weights_padded,
+                position_ids_padded,
+                attention_mask,
+            ),
             onnx_path,
-            input_names=["patches", "bilinear_indices", "bilinear_weights", "position_ids", "attention_mask"],
-            output_names=["pooler_output"],
+            input_names=input_name_with_idx,
+            output_names=output_name_with_idx,
             opset_version=args.op_version,
             dynamo=False,
             do_constant_folding=True,
@@ -453,17 +476,31 @@ def export_vision_onnx(args, logger):
 
     logger.info("使用 onnxruntime 验证 ONNX 输出...")
     providers = (
-        ["CUDAExecutionProvider", "CPUExecutionProvider"] if torch.cuda.is_available() else ["CPUExecutionProvider"]
+        [
+            "CUDAExecutionProvider",
+            "CPUExecutionProvider",
+        ]
+        if torch.cuda.is_available()
+        else ["CPUExecutionProvider"]
     )
     ort_session = ort.InferenceSession(onnx_path, providers=providers)
 
+    # 构造带序号输入的 onnxruntime 输入字典, 键名与导出时的 input_names 保持一致;
     ort_inputs = {
-        "patches": patches_padded.cpu().numpy().astype(np_dtype),
-        "bilinear_indices": bilinear_indices_padded.cpu().numpy().astype(np.int64),
-        "bilinear_weights": bilinear_weights_padded.cpu().numpy().astype(np_dtype),
-        "position_ids": position_ids_padded.cpu().numpy().astype(np.int64),
-        "attention_mask": attention_mask.cpu().numpy().astype(np_dtype),
+        name: tensor
+        for name, tensor in zip(
+            input_name_with_idx,
+            [
+                patches_padded.cpu().numpy().astype(np_dtype),
+                bilinear_indices_padded.cpu().numpy().astype(np.int64),
+                bilinear_weights_padded.cpu().numpy().astype(np_dtype),
+                position_ids_padded.cpu().numpy().astype(np.int64),
+                attention_mask.cpu().numpy().astype(np_dtype),
+            ],
+            strict=True,
+        )
     }
+
     onnx_output = ort_session.run(None, ort_inputs)[0][:valid_tokens]
     torch_output = wrapper_valid.detach().cpu().numpy().astype(np_dtype)
 
@@ -632,6 +669,7 @@ class Qwen3_5TextRotaryEmbedding(nn.Module):
         emb = torch.cat((freqs, freqs), dim=-1)  # (bs, seq_len, rotary_dim)
         cos = emb.cos()
         sin = emb.sin()
+
         return cos, sin
 
 
@@ -806,10 +844,20 @@ def _chunk_gated_delta_rule(
     v_beta = v_beta.reshape(bsz, n_heads, n_chunks, chunk_size, head_v_dim)
     g = g.reshape(bsz, n_heads, n_chunks, chunk_size)
 
-    triu_mask = torch.triu(torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=query.device), diagonal=0)
+    # aten::triu / aten::tril 在 onnx opset 11 中不受支持, 改用 numpy 预生成常量掩码;
+    triu_mask = torch.tensor(
+        np.triu(np.ones((chunk_size, chunk_size), dtype=bool), k=0),
+        dtype=torch.bool,
+        device=query.device,
+    )
+    tril_mask = torch.tensor(
+        np.tril(np.ones((chunk_size, chunk_size), dtype=np.float32), k=0),
+        dtype=g.dtype,
+        device=g.device,
+    )
 
     g = g.cumsum(dim=-1)
-    decay_mask = ((g.unsqueeze(-1) - g.unsqueeze(-2)).tril().exp()).tril()
+    decay_mask = ((g.unsqueeze(-1) - g.unsqueeze(-2)) * tril_mask).exp() * tril_mask
     a_mat = -((k_beta @ key.transpose(-1, -2)) * decay_mask).masked_fill(triu_mask, 0)
 
     # 求解严格下三角块内注意力: (I - A)^{-1} = I + A + A^2 + ... + A^(n-1);
@@ -823,7 +871,14 @@ def _chunk_gated_delta_rule(
 
     value = attn @ v_beta
     k_cumdecay = attn @ (k_beta * g.exp().unsqueeze(-1))
-    last_state = torch.zeros(bsz, n_heads, head_k_dim, head_v_dim, dtype=value.dtype, device=value.device)
+    last_state = torch.zeros(
+        bsz,
+        n_heads,
+        head_k_dim,
+        head_v_dim,
+        dtype=value.dtype,
+        device=value.device,
+    )
 
     chunk_outputs = []
     for i in range(n_chunks):
@@ -881,11 +936,19 @@ class Qwen3_5TextPrefillONNX(nn.Module):
 
         # GQA 扩展;
         key_repeated = key_states[:, :, None, :, :].expand(
-            bsz, attn.num_kv_heads, attn.num_kv_groups, q_len, attn.head_dim
+            bsz,
+            attn.num_kv_heads,
+            attn.num_kv_groups,
+            q_len,
+            attn.head_dim,
         )
         key_repeated = key_repeated.reshape(bsz, attn.num_heads, q_len, attn.head_dim)
         value_repeated = value_states[:, :, None, :, :].expand(
-            bsz, attn.num_kv_heads, attn.num_kv_groups, q_len, attn.head_dim
+            bsz,
+            attn.num_kv_heads,
+            attn.num_kv_groups,
+            q_len,
+            attn.head_dim,
         )
         value_repeated = value_repeated.reshape(bsz, attn.num_heads, q_len, attn.head_dim)
 
@@ -929,7 +992,12 @@ class Qwen3_5TextPrefillONNX(nn.Module):
             key = key.repeat_interleave(ratio, dim=2)
 
         core_attn_out, present_state = _chunk_gated_delta_rule(
-            query.float(), key.float(), value.float(), beta, g, self.chunk_size
+            query.float(),
+            key.float(),
+            value.float(),
+            beta,
+            g,
+            self.chunk_size,
         )
 
         core_attn_out = core_attn_out.reshape(-1, attn.head_v_dim)
@@ -956,7 +1024,11 @@ class Qwen3_5TextPrefillONNX(nn.Module):
             hidden_states = layer.input_layernorm(hidden_states)
             if layer.block_type == "full_attention":
                 hidden_states, present_key, present_value = self._full_attn(
-                    layer, hidden_states, cos, sin, attention_mask
+                    layer,
+                    hidden_states,
+                    cos,
+                    sin,
+                    attention_mask,
                 )
                 outputs.extend([present_key, present_value])
             else:
@@ -1010,11 +1082,19 @@ class Qwen3_5TextDecodeONNX(nn.Module):
 
         kv_len = new_key.shape[2]
         key_repeated = new_key[:, :, None, :, :].expand(
-            bsz, attn.num_kv_heads, attn.num_kv_groups, kv_len, attn.head_dim
+            bsz,
+            attn.num_kv_heads,
+            attn.num_kv_groups,
+            kv_len,
+            attn.head_dim,
         )
         key_repeated = key_repeated.reshape(bsz, attn.num_heads, kv_len, attn.head_dim)
         value_repeated = new_value[:, :, None, :, :].expand(
-            bsz, attn.num_kv_heads, attn.num_kv_groups, kv_len, attn.head_dim
+            bsz,
+            attn.num_kv_heads,
+            attn.num_kv_groups,
+            kv_len,
+            attn.head_dim,
         )
         value_repeated = value_repeated.reshape(bsz, attn.num_heads, kv_len, attn.head_dim)
 
@@ -1165,7 +1245,8 @@ def export_text_onnx(args, logger):  # noqa: C901
     copy_text_weights(hf_model, causal_lm)
     del hf_model
 
-    os.makedirs(args.save_dir, exist_ok=True)
+    save_dir = os.path.join(os.path.abspath(args.save_dir), os.path.basename(args.model_path))
+    os.makedirs(save_dir, exist_ok=True)
     config_meta = {
         "seq_len": str(args.seq_len),
         "cache_len": str(args.cache_len),
@@ -1177,22 +1258,24 @@ def export_text_onnx(args, logger):  # noqa: C901
     prefill_wrapper = Qwen3_5TextPrefillONNX(causal_lm, args.seq_len, args.chunk_size)
     prefill_wrapper.eval()
 
-    prefill_onnx_path = os.path.join(args.save_dir, f"qwen3_5_llm_prefill_seq{args.seq_len}.onnx")
+    prefill_onnx_path = os.path.join(save_dir, f"qwen3_5_llm_prefill_seq{args.seq_len}.onnx")
     logger.info(f"导出 prefill ONNX (opset={args.op_version}) ...")
 
     input_ids = torch.zeros(1, args.seq_len, dtype=torch.int64, device=device)
     position_ids = torch.arange(args.seq_len, device=device).view(1, 1, -1).expand(3, 1, -1).contiguous()
     attention_mask = _build_causal_mask(args.seq_len, device, torch_dtype)
 
-    prefill_input_names = ["input_ids", "position_ids", "attention_mask"]
-    prefill_output_names = ["logits"]
+    prefill_input_name_list = ["input_ids", "position_ids", "attention_mask"]
+    prefill_input_names = [f"in_{idx:02d}_{name}" for idx, name in enumerate(prefill_input_name_list)]
+    prefill_output_name_list = ["logits"]
     for i, layer in enumerate(causal_lm.model.layers):
         if layer.block_type == "full_attention":
-            prefill_output_names.append(f"present_key_{i}")
-            prefill_output_names.append(f"present_value_{i}")
+            prefill_output_name_list.append(f"present_key_{i:02d}")
+            prefill_output_name_list.append(f"present_value_{i:02d}")
         else:
-            prefill_output_names.append(f"present_state_{i}")
-            prefill_output_names.append(f"present_conv_{i}")
+            prefill_output_name_list.append(f"present_state_{i:02d}")
+            prefill_output_name_list.append(f"present_conv_{i:02d}")
+    prefill_output_names = [f"out_{idx:02d}_{name}" for idx, name in enumerate(prefill_output_name_list)]
 
     with torch.no_grad():
         torch.onnx.export(
@@ -1211,41 +1294,66 @@ def export_text_onnx(args, logger):  # noqa: C901
     decode_wrapper = Qwen3_5TextDecodeONNX(causal_lm, args.cache_len)
     decode_wrapper.eval()
 
-    decode_onnx_path = os.path.join(args.save_dir, f"qwen3_5_llm_decode_cache{args.cache_len}.onnx")
+    decode_onnx_path = os.path.join(save_dir, f"qwen3_5_llm_decode_cache{args.cache_len}.onnx")
     logger.info(f"导出 decode ONNX (opset={args.op_version}) ...")
 
     decode_ids = torch.zeros(1, 1, dtype=torch.int64, device=device)
     decode_pos = torch.zeros(3, 1, 1, dtype=torch.int64, device=device)
 
-    decode_input_names = ["input_ids", "position_ids"]
+    decode_input_name_list = ["input_ids", "position_ids"]
     decode_dummy_inputs = [decode_ids, decode_pos]
-    decode_output_names = ["logits"]
+    decode_output_name_list = ["logits"]
 
     for i, layer in enumerate(causal_lm.model.layers):
         if layer.block_type == "full_attention":
             attn = layer.self_attn
             past_key = torch.zeros(
-                1, attn.num_kv_heads, args.cache_len, attn.head_dim, device=device, dtype=torch_dtype
+                1,
+                attn.num_kv_heads,
+                args.cache_len,
+                attn.head_dim,
+                device=device,
+                dtype=torch_dtype,
             )
             past_value = torch.zeros(
-                1, attn.num_kv_heads, args.cache_len, attn.head_dim, device=device, dtype=torch_dtype
+                1,
+                attn.num_kv_heads,
+                args.cache_len,
+                attn.head_dim,
+                device=device,
+                dtype=torch_dtype,
             )
             decode_dummy_inputs.extend([past_key, past_value])
-            decode_input_names.append(f"past_key_{i}")
-            decode_input_names.append(f"past_value_{i}")
-            decode_output_names.append(f"present_key_{i}")
-            decode_output_names.append(f"present_value_{i}")
+            decode_input_name_list.append(f"past_key_{i:02d}")
+            decode_input_name_list.append(f"past_value_{i:02d}")
+            decode_output_name_list.append(f"present_key_{i:02d}")
+            decode_output_name_list.append(f"present_value_{i:02d}")
         else:
             attn = layer.linear_attn
             past_state = torch.zeros(
-                1, attn.num_v_heads, attn.head_k_dim, attn.head_v_dim, device=device, dtype=torch_dtype
+                1,
+                attn.num_v_heads,
+                attn.head_k_dim,
+                attn.head_v_dim,
+                device=device,
+                dtype=torch_dtype,
             )
-            past_conv = torch.zeros(1, attn.conv_dim, attn.conv_kernel_size - 1, device=device, dtype=torch_dtype)
+            past_conv = torch.zeros(
+                1,
+                attn.conv_dim,
+                attn.conv_kernel_size - 1,
+                device=device,
+                dtype=torch_dtype,
+            )
             decode_dummy_inputs.extend([past_state, past_conv])
-            decode_input_names.append(f"past_state_{i}")
-            decode_input_names.append(f"past_conv_{i}")
-            decode_output_names.append(f"present_state_{i}")
-            decode_output_names.append(f"present_conv_{i}")
+            decode_input_name_list.append(f"past_state_{i:02d}")
+            decode_input_name_list.append(f"past_conv_{i:02d}")
+            decode_output_name_list.append(f"present_state_{i:02d}")
+            decode_output_name_list.append(f"present_conv_{i:02d}")
+
+    # 生成带序号输入名与输出名 (与视觉模型约定一致);
+    decode_input_names = [f"in_{idx:02d}_{name}" for idx, name in enumerate(decode_input_name_list)]
+    decode_output_names = [f"out_{idx:02d}_{name}" for idx, name in enumerate(decode_output_name_list)]
 
     with torch.no_grad():
         torch.onnx.export(
@@ -1295,15 +1403,20 @@ def export_text_onnx(args, logger):  # noqa: C901
     # ===================== onnxruntime 验证 =====================
     logger.info("使用 onnxruntime 验证 ONNX 输出 ...")
     providers = (
-        ["CUDAExecutionProvider", "CPUExecutionProvider"] if torch.cuda.is_available() else ["CPUExecutionProvider"]
+        [
+            "CUDAExecutionProvider",
+            "CPUExecutionProvider",
+        ]
+        if torch.cuda.is_available()
+        else ["CPUExecutionProvider"]
     )
 
     # prefill 验证;
     prefill_session = ort.InferenceSession(prefill_onnx_path, providers=providers)
     prefill_ort_inputs = {
-        "input_ids": input_ids.cpu().numpy().astype(np.int64),
-        "position_ids": position_ids.cpu().numpy().astype(np.int64),
-        "attention_mask": attention_mask.cpu().numpy().astype(np_dtype),
+        prefill_input_names[0]: input_ids.cpu().numpy().astype(np.int64),
+        prefill_input_names[1]: position_ids.cpu().numpy().astype(np.int64),
+        prefill_input_names[2]: attention_mask.cpu().numpy().astype(np_dtype),
     }
     prefill_ort_out = prefill_session.run(None, prefill_ort_inputs)
     prefill_torch_logits = prefill_out[0].detach().cpu().numpy().astype(np_dtype)
@@ -1313,8 +1426,8 @@ def export_text_onnx(args, logger):  # noqa: C901
     # decode 验证 (onnx 与 torch 使用相同的 prefill cache 输入);
     decode_session = ort.InferenceSession(decode_onnx_path, providers=providers)
     decode_ort_inputs = {
-        "input_ids": decode_ids.cpu().numpy().astype(np.int64),
-        "position_ids": decode_pos.cpu().numpy().astype(np.int64),
+        decode_input_names[0]: decode_ids.cpu().numpy().astype(np.int64),
+        decode_input_names[1]: decode_pos.cpu().numpy().astype(np.int64),
     }
     # decode_input_names[2:] 才是各层 cache 输入 (跳过 input_ids 与 position_ids);
     for name, tensor in zip(decode_input_names[2:], decode_cache, strict=False):
