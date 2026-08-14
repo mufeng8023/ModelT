@@ -38,7 +38,6 @@ import tempfile
 
 import numpy as np
 import onnxruntime as ort
-from onnxsim import simplify
 from PIL import Image
 import torch
 from torch import nn
@@ -47,18 +46,10 @@ from transformers import AutoModelForImageTextToText
 from transformers.models.qwen3_5.modeling_qwen3_5 import apply_rotary_pos_emb_vision
 from transformers.vision_utils import get_vision_bilinear_indices_and_weights, get_vision_position_ids
 
-import onnx
-
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
-
-# 导出大模型时 torch 的 external data 会大量写临时文件; 系统 /tmp 可能空间不足,
-# 统一将临时目录指向项目目录下的 .onnx_tmp, 避免导出中途因磁盘写满而卡死;
-_ONNX_TMP_DIR = os.path.join(PROJECT_ROOT, ".onnx_tmp")
-os.makedirs(_ONNX_TMP_DIR, exist_ok=True)
-os.environ["TMPDIR"] = _ONNX_TMP_DIR
 
 from utils.get_logger import get_logger, TimeFunctionExecution
 
@@ -364,6 +355,8 @@ def _save_onnx_external_data(model, onnx_path):
 
     权重张量单独写入 .data 文件, 避免单个序列化文件超过 2GB 上限;
     """
+    import onnx
+
     location = os.path.splitext(os.path.basename(onnx_path))[0] + ".data"
     onnx.save(
         model,
@@ -545,6 +538,10 @@ def export_vision_onnx(args, logger):
         logger.warning(f"输出存在偏差: {exc}")
 
     logger.info("使用 onnxsim 优化模型并保存到最终目录 ...")
+    from onnxsim import simplify
+
+    import onnx
+
     try:
         onnx_model = onnx.load(tmp_onnx_path)
         model_sim, check = simplify(onnx_model)
@@ -1468,6 +1465,10 @@ def export_text_onnx(args, logger):  # noqa: C901
 
     # ===================== 写入 metadata, onnxsim 优化并回写到最终目录 =====================
     logger.info("写入 metadata, 使用 onnxsim 优化并保存到最终目录 ...")
+    from onnxsim import simplify
+
+    import onnx
+
     for tmp_path, final_path in ((prefill_tmp_path, prefill_onnx_path), (decode_tmp_path, decode_onnx_path)):
         try:
             onnx_model = onnx.load(tmp_path)
@@ -1509,7 +1510,22 @@ if __name__ == "__main__":
         msg_fmt="%(asctime)s [%(levelname)s] %(message)s",
     )
 
-    with TimeFunctionExecution(logger=logger):
-        # 顺序导出: 先视觉模型, 再 LLM 文本解码器 (prefill + decode);
-        export_vision_onnx(args, logger)
-        export_text_onnx(args, logger)
+    # onnx/onnxsim 的 simplify 与 external data 保存阶段会大量读写临时文件, 系统 /tmp 可能空间不足;
+    # 将 onnx 专用临时目录放在 save_dir 下 (独立随机命名, 便于与其它日志/临时文件区分), 退出时统一清理;
+    # 需在导入并运行 onnx/onnxsim 之前设置 TMPDIR/TEMP/TMP, 避免缓存到系统 /tmp 后触发 Errno 28;
+    save_dir_root = os.path.abspath(args.save_dir)
+    os.makedirs(save_dir_root, exist_ok=True)
+    onnx_ops_tmp_dir = tempfile.mkdtemp(prefix="qwen3_5_onnx_ops_tmp_", dir=save_dir_root)
+    os.environ["TMPDIR"] = onnx_ops_tmp_dir
+    os.environ["TEMP"] = onnx_ops_tmp_dir
+    os.environ["TMP"] = onnx_ops_tmp_dir
+    logger.info(f"onnx/onnxsim 专用临时目录: {onnx_ops_tmp_dir}")
+
+    try:
+        with TimeFunctionExecution(logger=logger):
+            # 顺序导出: 先视觉模型, 再 LLM 文本解码器 (prefill + decode);
+            export_vision_onnx(args, logger)
+            export_text_onnx(args, logger)
+    finally:
+        shutil.rmtree(onnx_ops_tmp_dir, ignore_errors=True)
+        logger.info(f"已清理 onnx/onnxsim 专用临时目录: {onnx_ops_tmp_dir}")
