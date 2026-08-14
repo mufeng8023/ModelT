@@ -1281,7 +1281,7 @@ def export_text_onnx(args, logger):  # noqa: C901
     save_dir = os.path.join(os.path.abspath(args.save_dir), os.path.basename(args.model_path))
     os.makedirs(save_dir, exist_ok=True)
     # 使用 tempfile 生成随机临时目录, 承载原始导出模型;
-    tmp_dir = tempfile.mkdtemp(prefix="qwen3_5_text_tmp_", dir=save_dir)
+    prefill_tmp_dir = tempfile.mkdtemp(prefix="qwen3_5_text_prefill_tmp_", dir=save_dir)
     config_meta = {
         "seq_len": str(args.seq_len),
         "cache_len": str(args.cache_len),
@@ -1293,7 +1293,7 @@ def export_text_onnx(args, logger):  # noqa: C901
     prefill_wrapper = Qwen3_5TextPrefillONNX(causal_lm, args.seq_len, args.chunk_size)
     prefill_wrapper.eval()
 
-    prefill_tmp_path = os.path.join(tmp_dir, f"qwen3_5_llm_prefill_seq{args.seq_len}.onnx")
+    prefill_tmp_path = os.path.join(prefill_tmp_dir, f"qwen3_5_llm_prefill_seq{args.seq_len}.onnx")
     prefill_onnx_path = os.path.join(save_dir, f"qwen3_5_llm_prefill_seq{args.seq_len}.onnx")
     logger.info(f"导出 prefill ONNX (opset={args.op_version}) ...")
 
@@ -1330,7 +1330,9 @@ def export_text_onnx(args, logger):  # noqa: C901
     decode_wrapper = Qwen3_5TextDecodeONNX(causal_lm, args.cache_len)
     decode_wrapper.eval()
 
-    decode_tmp_path = os.path.join(tmp_dir, f"qwen3_5_llm_decode_cache{args.cache_len}.onnx")
+    # 使用 tempfile 生成随机临时目录, 承载原始导出模型;
+    decode_tmp_dir = tempfile.mkdtemp(prefix="qwen3_5_text_decode_tmp_", dir=save_dir)
+    decode_tmp_path = os.path.join(decode_tmp_dir, f"qwen3_5_llm_decode_cache{args.cache_len}.onnx")
     decode_onnx_path = os.path.join(save_dir, f"qwen3_5_llm_decode_cache{args.cache_len}.onnx")
     logger.info(f"导出 decode ONNX (opset={args.op_version}) ...")
 
@@ -1489,7 +1491,8 @@ def export_text_onnx(args, logger):  # noqa: C901
         model_size = _model_file_size_mb(path)
         logger.info(f"{os.path.basename(path)} 大小: {model_size:.2f} MB")
 
-    shutil.rmtree(tmp_dir, ignore_errors=True)
+    shutil.rmtree(prefill_tmp_dir, ignore_errors=True)
+    shutil.rmtree(decode_tmp_dir, ignore_errors=True)
     logger.info("LLM 文本解码器导出完成;")
 
 
