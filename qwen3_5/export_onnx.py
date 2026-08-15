@@ -560,6 +560,17 @@ def export_vision_onnx(args, logger):
     shutil.rmtree(tmp_dir, ignore_errors=True)
     logger.info("视觉模型导出完成;")
 
+    # 返回有效 token 的视觉特征 (长度为 valid_tokens), 供 LLM prefill 作为真实输入;
+    vision_features = wrapper_out[:valid_tokens].detach()
+
+    # 释放视觉侧模型引用与显存, 缓解后续 LLM onnxsim 阶段的内存压力;
+    del wrapper
+    del model
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    return vision_features, valid_tokens
+
 
 # ============================================================================
 # 以下为 LLM 文本解码器的完整自实现 (不依赖 inference_wot)
@@ -890,14 +901,13 @@ def _chunk_gated_delta_rule(
     decay_mask = ((g.unsqueeze(-1) - g.unsqueeze(-2)) * tril_mask).exp() * tril_mask
     a_mat = -((k_beta @ key.transpose(-1, -2)) * decay_mask).masked_fill(triu_mask, 0)
 
-    # 求解严格下三角块内注意力: (I - A)^{-1} = I + A + A^2 + ... + A^(n-1);
-    eye = torch.eye(chunk_size, dtype=a_mat.dtype, device=a_mat.device)
-    x_mat = eye + a_mat
-    power = a_mat
-    for _ in range(2, chunk_size):
-        power = power @ a_mat
-        x_mat = x_mat + power
-    attn = x_mat
+    # 使用 forward substitution 递推求解 (I - A)^{-1}, 避免 Neumann 级数高次幂在 float32 下溢出;
+    attn = a_mat
+    for i in range(1, chunk_size):
+        row = attn[..., i, :i].clone()
+        sub = attn[..., :i, :i].clone()
+        attn[..., i, :i] = row + (row.unsqueeze(-1) * sub).sum(-2)
+    attn = attn + torch.eye(chunk_size, dtype=attn.dtype, device=attn.device)
 
     value = attn @ v_beta
     k_cumdecay = attn @ (k_beta * g.exp().unsqueeze(-1))
@@ -1040,12 +1050,12 @@ class Qwen3_5TextPrefillONNX(nn.Module):
 
     def forward(
         self,
-        input_ids: torch.Tensor,
+        inputs_embeds: torch.Tensor,
         position_ids: torch.Tensor,
         attention_mask: torch.Tensor,
     ) -> tuple:
-        bsz, q_len = input_ids.shape
-        hidden_states = self.causal_lm.model.embed_tokens(input_ids)
+        bsz, q_len, _ = inputs_embeds.shape
+        hidden_states = inputs_embeds
         cos, sin = self.causal_lm.model.rotary_emb(hidden_states, position_ids)
 
         outputs = []
@@ -1241,8 +1251,17 @@ def _build_causal_mask(seq_len: int, device: torch.device, dtype: torch.dtype) -
     return mask
 
 
-def export_text_onnx(args, logger):  # noqa: C901
-    """导出 Qwen3.5 LLM 文本解码器为 ONNX (prefill + decode) 并验证与 torch 输出一致;"""
+def export_text_onnx(  # noqa: C901
+    args,
+    logger,
+    vision_features: torch.Tensor | None = None,
+    vision_valid_tokens: int = 0,
+):
+    """导出 Qwen3.5 LLM 文本解码器为 ONNX (prefill + decode) 并验证与 torch 输出一致;
+
+    prefill 输入使用 inputs_embeds (而非 input_ids), 前 vision_valid_tokens 个 token
+    由视觉编码器的输出填充, 其余位置补零, 以真实视觉特征验证 prefill 数值一致性;
+    """
     if args.device >= 0 and torch.cuda.is_available():
         device = torch.device(f"cuda:{args.device}")
     else:
@@ -1294,11 +1313,16 @@ def export_text_onnx(args, logger):  # noqa: C901
     prefill_onnx_path = os.path.join(save_dir, f"qwen3_5_llm_prefill_seq{args.seq_len}.onnx")
     logger.info(f"导出 prefill ONNX (opset={args.op_version}) ...")
 
-    input_ids = torch.zeros(1, args.seq_len, dtype=torch.int64, device=device)
+    # 构造 prefill 输入 embeddings; 使用 vision 输出填充前 vision_valid_tokens 个 token,
+    # 其余位置补零; 输入张量 shape 固定为 (1, seq_len, hidden_size);
+    inputs_embeds = torch.zeros(1, args.seq_len, text_config.hidden_size, device=device, dtype=torch_dtype)
+    if vision_features is not None and vision_valid_tokens > 0:
+        n_fill = min(vision_valid_tokens, args.seq_len)
+        inputs_embeds[0, :n_fill] = vision_features[:n_fill].to(device=device, dtype=torch_dtype)
     position_ids = torch.arange(args.seq_len, device=device).view(1, 1, -1).expand(3, 1, -1).contiguous()
     attention_mask = _build_causal_mask(args.seq_len, device, torch_dtype)
 
-    prefill_input_name_list = ["input_ids", "position_ids", "attention_mask"]
+    prefill_input_name_list = ["inputs_embeds", "position_ids", "attention_mask"]
     prefill_input_names = [f"in_{idx:02d}_{name}" for idx, name in enumerate(prefill_input_name_list)]
     prefill_output_name_list = ["logits"]
     for i, layer in enumerate(causal_lm.model.layers):
@@ -1313,7 +1337,7 @@ def export_text_onnx(args, logger):  # noqa: C901
     with torch.no_grad():
         torch.onnx.export(
             prefill_wrapper,
-            (input_ids, position_ids, attention_mask),
+            (inputs_embeds, position_ids, attention_mask),
             prefill_tmp_path,
             input_names=prefill_input_names,
             output_names=prefill_output_names,
@@ -1407,7 +1431,7 @@ def export_text_onnx(args, logger):  # noqa: C901
     # ===================== torch 参考输出 =====================
     logger.info("生成 torch 参考输出以验证 ...")
     with torch.no_grad():
-        prefill_out = prefill_wrapper(input_ids, position_ids, attention_mask)
+        prefill_out = prefill_wrapper(inputs_embeds, position_ids, attention_mask)
 
     # 构造 decode 的 cache 输入 (复用 prefill 输出);
     # 当 seq_len != cache_len 时, full-attention 的 K/V 需截取最后 cache_len 个 token;
@@ -1440,7 +1464,7 @@ def export_text_onnx(args, logger):  # noqa: C901
     # prefill 验证;
     prefill_session = ort.InferenceSession(prefill_tmp_path, providers=providers)
     prefill_ort_inputs = {
-        prefill_input_names[0]: input_ids.cpu().numpy().astype(np.int64),
+        prefill_input_names[0]: inputs_embeds.cpu().numpy().astype(np_dtype),
         prefill_input_names[1]: position_ids.cpu().numpy().astype(np.int64),
         prefill_input_names[2]: attention_mask.cpu().numpy().astype(np_dtype),
     }
@@ -1524,8 +1548,14 @@ if __name__ == "__main__":
     try:
         with TimeFunctionExecution(logger=logger):
             # 顺序导出: 先视觉模型, 再 LLM 文本解码器 (prefill + decode);
-            export_vision_onnx(args, logger)
-            export_text_onnx(args, logger)
+            # 视觉特征作为 LLM prefill 的真实输入, 替代全零的随机输入;
+            vision_features, vision_valid_tokens = export_vision_onnx(args, logger)
+            export_text_onnx(
+                args,
+                logger,
+                vision_features=vision_features,
+                vision_valid_tokens=vision_valid_tokens,
+            )
     finally:
         shutil.rmtree(onnx_ops_tmp_dir, ignore_errors=True)
         logger.info(f"已清理 onnx/onnxsim 专用临时目录: {onnx_ops_tmp_dir}")
